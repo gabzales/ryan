@@ -1506,12 +1506,20 @@ app.get('/ryanewera-setup', async (req, res) => {
 // wallet) -- lihat transactions.push() untuk deposit/reseller/gacha/
 // adjustment, tidak satupun yang set productId. Helper ini dipakai di
 // ketiga tempat supaya logikanya konsisten & gampang dirawat satu pintu.
-function computeLeaderboard(transactions, users, limit = null) {
+function computeLeaderboard(transactions, users, limit = null, opts = {}) {
+  // opts.monthly = true -> hanya transaksi bulan berjalan (zona WIB), seperti leaderboard Thanhub
+  let from = 0, to = Infinity;
+  if (opts.monthly) { const r = lbMonthRange(); from = r.start; to = r.end; }
   const userStats = {};
   transactions.forEach(t => {
     if (t.status === 'done' && t.userId && t.productId) {
-      if (!userStats[t.userId]) userStats[t.userId] = { userId: t.userId, totalTransactions: 0, totalSpent: 0 };
+      if (opts.monthly) {
+        const at = Date.parse(t.paidAt || t.createdAt || '') || 0;
+        if (at < from || at >= to) return;
+      }
+      if (!userStats[t.userId]) userStats[t.userId] = { userId: t.userId, totalTransactions: 0, totalSpent: 0, totalQty: 0 };
       userStats[t.userId].totalTransactions++;
+      userStats[t.userId].totalQty += Math.max(1, parseInt(t.qty) || 1);
       userStats[t.userId].totalSpent += (Number(t.price) || 0);
     }
   });
@@ -1520,14 +1528,29 @@ function computeLeaderboard(transactions, users, limit = null) {
     return {
       userId: stat.userId,
       username: u?.username || 'User',
+      handle: lbMaskHandle(u?.username || 'user'),
       photo: u?.photo || null,
+      isReseller: !!(u && u.is_reseller),
       totalTransactions: stat.totalTransactions,
+      totalQty: stat.totalQty,
       totalSpent: stat.totalSpent
     };
   });
-  entries.sort((a, b) => b.totalTransactions - a.totalTransactions || b.totalSpent - a.totalSpent);
+  if (opts.monthly) entries.sort((a, b) => b.totalSpent - a.totalSpent || b.totalQty - a.totalQty);
+  else entries.sort((a, b) => b.totalTransactions - a.totalTransactions || b.totalSpent - a.totalSpent);
   entries.forEach((item, i) => { item.rank = i + 1; });
   return limit ? entries.slice(0, limit) : entries;
+}
+// Awal & akhir bulan berjalan (WIB) dalam ms.
+function lbMonthRange(now = Date.now()) {
+  const W = 7 * 3600 * 1000, d = new Date(now + W), y = d.getUTCFullYear(), m = d.getUTCMonth();
+  return { start: Date.UTC(y, m, 1) - W, end: Date.UTC(y, m + 1, 1) - W };
+}
+// "@dhan****do": tidak membuka identitas pembeli.
+function lbMaskHandle(name) {
+  const l = String(name || '').replace(/[^a-z0-9]/gi, '') || 'user';
+  if (l.length <= 6) return '@' + l.slice(0, 2) + '****';
+  return '@' + l.slice(0, 4) + '****' + l.slice(-2);
 }
 
 // Perbandingan secret constant-time (hindari timing attack pada ?secret=).
@@ -2934,6 +2957,23 @@ function resolveStockSourceForDays(product, selectedDays, selectedUnit) {
   return 'manual';
 }
 
+// Ambil key dari respons order Thanhub (bentuk apa pun: keys[{key}], keys[str], codes[], key).
+function extractThanhubKey(result) {
+  const d0 = result && result.data;
+  const d = (d0 && d0.data && typeof d0.data === 'object' && !Array.isArray(d0.data)) ? d0.data : d0;
+  if (!d) return null;
+  const pick = v => {
+    if (!v) return null;
+    if (typeof v === 'string') return v.trim() || null;
+    if (typeof v === 'object') return pick(v.key || v.code || v.license || v.value);
+    return null;
+  };
+  const arrs = [d.keys, d.codes, d.items, d.licenses].filter(Array.isArray);
+  const found = [];
+  for (const a of arrs) for (const v of a) { const k = pick(v); if (k) found.push(k); }
+  if (found.length) return found.join('\n');
+  return pick(d.key) || pick(d.code) || null;
+}
 async function resolveProductKey(product, selectedDays, settings, ctx = {}) {
   const selectedUnit = ctx.selectedUnit || 'hari';
   const stockSource = resolveStockSourceForDays(product, selectedDays, selectedUnit);
@@ -2997,15 +3037,24 @@ async function resolveProductKey(product, selectedDays, settings, ctx = {}) {
     if (variantId === null || variantId === undefined || variantId === '') {
       return { key: null, outOfStock: true, error: 'Varian ini belum di-mapping ke Thanhub (pilih varian di Edit Produk).' };
     }
-    const result = await thanhubApi.orderKey(settings, { variantId, idempotencyKey: ctx.idempotencyKey });
-    if (result.success) {
-      const key = result.data?.codes?.[0] || null;
-      await checkProviderBalance('thanhub', result.data?.balance);
-      return { key, outOfStock: !key, error: key ? null : 'Thanhub tidak mengembalikan key' };
+    let result = await thanhubApi.orderKey(settings, { variantId, idempotencyKey: ctx.idempotencyKey });
+    // ref_in_progress (409): order dgn ref sama masih diproses Thanhub -> tunggu & ulang (ref sama = aman, tidak potong saldo 2x)
+    for (let t = 0; t < 3 && result && !result.success && result.code === 'ref_in_progress'; t++) {
+      await new Promise(r => setTimeout(r, 1500));
+      result = await thanhubApi.orderKey(settings, { variantId, idempotencyKey: ctx.idempotencyKey });
     }
+    if (result && result.success) {
+      // Respons asli Thanhub: data.keys = [{key, expires_at}]. Parser lama cuma baca data.codes
+      // sehingga key tidak terbaca -> "bayar sukses tapi key kosong". Sekarang terima semua bentuk.
+      const key = extractThanhubKey(result);
+      await checkProviderBalance('thanhub', (result.data && result.data.balance) ?? (result.data && result.data.data && result.data.data.balance));
+      if (!key) console.error('[thanhub] sukses tapi key kosong, raw:', JSON.stringify(result).slice(0, 500));
+      return { key, outOfStock: !key, error: key ? null : 'Thanhub tidak mengembalikan key (cek order di dashboard Thanhub)' };
+    }
+    result = result || { success: false, code: 'no_response', message: 'tidak ada respons' };
     console.error('[thanhub] order gagal:', result.code, result.message);
     if (result.code === 'insufficient_balance') { console.error('[thanhub] SALDO RESELLER HABIS -- topup di Thanhub'); await checkProviderBalance('thanhub', 0, { force: true }); }
-    return { key: null, outOfStock: true, error: thanhubApi.customerMessage(result.code), code: result.code };
+    return { key: null, outOfStock: true, error: `${thanhubApi.customerMessage(result.code)} [thanhub:${result.code || 'error'}${result.message ? ' - ' + String(result.message).slice(0, 120) : ''}]`, code: result.code };
   }
 
   // ── Mode 'drip' — auto restock live dari Drip Platform API v1 (model SKU).
@@ -3073,16 +3122,34 @@ function countManualKeys(product, days, unit) {
   return days ? tagged + generic : generic + (ks.length - generic - tagged);
 }
 // Ambil qty key. Return { keys, error }. Berhenti di kegagalan pertama.
+// Ref ke provider max ~64 char. Id panjang (wallet-<user>-<produk>-<uuid>) dulu DIPOTONG sehingga bagian unik (uuid) di ujung
+// hilang -> semua order user yg sama utk produk yg sama punya ref sama -> provider (idempotent) balikin KEY YG SAMA.
+// Sekarang id panjang di-hash (stabil, tetap unik), bukan dipotong.
+function shortRef(id) {
+  const str = String(id == null ? '' : id);
+  if (str.length <= 40) return str;
+  return 'h' + require('crypto').createHash('sha256').update(str).digest('hex').slice(0, 39);
+}
 async function resolveProductKeys(product, selectedDays, settings, ctx, qty) {
   const keys = [];
   let error = null;
+  const base = shortRef(ctx.idempotencyKey);
   for (let i = 0; i < qty; i++) {
     const r = await resolveProductKey(product, selectedDays, settings, {
       ...ctx,
-      idempotencyKey: qty > 1 ? `${ctx.idempotencyKey}-${i + 1}`.slice(0, 64) : ctx.idempotencyKey
+      idempotencyKey: qty > 1 ? `${base}-${i + 1}` : base
     });
     if (!r.key) { error = r.error || 'Stok habis'; break; }
-    keys.push(r.key);
+    // jaga-jaga: provider balikin key yg sama dgn unit sebelumnya -> coba ulang dgn ref baru (maks 2x)
+    let kk = r.key, tries = 0;
+    while (qty > 1 && keys.includes(kk) && tries < 2) {
+      tries++;
+      const r2 = await resolveProductKey(product, selectedDays, settings, { ...ctx, idempotencyKey: `${base}-${i + 1}-r${tries}-${Date.now().toString(36)}` });
+      if (!r2.key) { error = r2.error || 'Stok habis'; kk = null; break; }
+      kk = r2.key;
+    }
+    if (!kk) break;
+    keys.push(kk);
   }
   return { keys, error };
 }
@@ -3967,7 +4034,7 @@ async function finalizeConfirmedPayment(refId) {
     }
 
     if (freshTx.status === 'done') {
-      return { success: true, status: 'done', key: freshTx.key, code: freshTx.code };
+      return { success: true, status: 'done', key: freshTx.key, code: freshTx.code, outOfStock: !freshTx.key && !!freshTx.outOfStock, stockError: freshTx.stockError || null };
     }
 
     const products = await readFresh('products.json');
@@ -4659,7 +4726,7 @@ app.get('/check-payment/:refId', requireAuth, async (req, res) => {
         const u = (await readFresh('users.json')).find(u => u.id === transaction.userId);
         return res.json({ success: true, status: 'done', type: 'deposit', balance: u?.balance || 0 });
       }
-      return res.json({ success: true, status: 'done', key: transaction.key, code: transaction.code });
+      return res.json({ success: true, status: 'done', key: transaction.key, code: transaction.code, outOfStock: !transaction.key && !!transaction.outOfStock, stockError: transaction.stockError || null });
     }
 
     // Static QRIS: tunggu konfirmasi manual admin
@@ -6367,14 +6434,21 @@ app.get('/leaderboard', (req, res) => {
   // Calculate leaderboard (hanya transaksi pembelian produk beneran, lihat
   // computeLeaderboard() untuk detail kenapa deposit/reseller/gacha/
   // adjustment tidak boleh ikut dihitung)
-  const leaderboard = computeLeaderboard(transactions, users);
+  const leaderboard = computeLeaderboard(transactions, users, 100, { monthly: true });
 
   const user = getSessionUser(req);
+  let me = null;
+  if (user && !user.isAdmin) {
+    const hit = leaderboard.find(x => x.userId === user.id);
+    me = hit ? { rank: hit.rank, spent: hit.totalSpent, qty: hit.totalQty, next: hit.rank > 1 ? Math.max(0, Math.ceil(leaderboard[hit.rank - 2].totalSpent - hit.totalSpent) + 1) : 0 } : { rank: null };
+  }
 
   res.render('pages/leaderboard', {
     leaderboard,
     settings,
-    user
+    user,
+    me,
+    endsAt: lbMonthRange().end
   });
 });
 
@@ -6673,7 +6747,7 @@ app.get('/api/leaderboard', (req, res) => {
   res.setHeader('Cache-Control', 'public, max-age=60, s-maxage=120, stale-while-revalidate=300');
   const transactions = readDB('transactions.json');
   const users = readDB('users.json');
-  const data = computeLeaderboard(transactions, users, 10).map(e => ({ ...e, isReal: true }));
+  const data = computeLeaderboard(transactions, users, 10, { monthly: true }).map(e => ({ ...e, username: e.handle, isReal: true }));
   res.json({ success: true, data });
 });
 
