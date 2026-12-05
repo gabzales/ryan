@@ -731,7 +731,7 @@ textarea.hm-input{resize:vertical;min-height:80px;}
             <iconify-icon icon="mdi:key-change" class="text-base"></iconify-icon> Reset Otomatis (API Reseller Drip)
         </div>
         <div class="text-[10px] text-zinc-500 mb-3">Pembeli reset key sendiri tanpa nunggu admin. Maks 3x reset per key seumur key (batas dari Drip). Token ini BEDA dengan API Key autorestock. Kalau Vercel sering diblokir (IP allowlist Drip), pakai permintaan manual di bawah sebagai cadangan.</div>
-        <% const __rTok = !!__rc.token; const __rOn = __rc.enabled !== false && __rTok; %>
+        <% const __rTok = !!(__rc.token || process.env.DRIPSTORE_API_TOKEN); const __rOn = __rc.enabled !== false && __rTok; %>
         <div class="text-[11px] mb-3 p-2 rounded-lg" style="background:<%= __rOn ? 'rgba(16,185,129,.1)' : 'rgba(239,68,68,.1)' %>;color:<%= __rOn ? '#34d399' : '#f87171' %>;">
             Status: <%= __rOn ? 'AKTIF - panel reset otomatis tampil di /reset-key' : ('NONAKTIF - ' + (__rc.enabled === false ? 'centang "Aktifkan reset otomatis" lalu Simpan' : 'isi API Token reset dari Drip lalu Simpan')) %>
         </div>
@@ -1004,8 +1004,6 @@ textarea.hm-input{resize:vertical;min-height:80px;}
     </div>
 
     <%- include('../partials/admin-supabase') %>
-
-    <%- include('../partials/admin-system-config') %>
 
     <!-- Info Situs -->
     <div class="neon-card p-5 mb-3">
