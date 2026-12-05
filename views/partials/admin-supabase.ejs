@@ -1,0 +1,38 @@
+<div class="neon-card p-5 mb-3">
+    <div class="text-xs font-bold text-emerald-400 mb-1 flex items-center gap-2">
+        <iconify-icon icon="mdi:database-lock"></iconify-icon> Kredensial Supabase
+    </div>
+    <div class="text-[10px] text-red-400 mb-3">Service Role Key memberi akses penuh ke database. Jangan dibagikan atau di-screenshot.</div>
+    <div class="setting-row-label">SUPABASE_URL</div>
+    <input id="sbUrl" type="text" readonly class="hm-input font-mono text-xs mb-3">
+    <div class="setting-row-label">SUPABASE_SERVICE_ROLE_KEY</div>
+    <input id="sbKey" type="text" readonly class="hm-input font-mono text-xs mb-2" value="••••••••••••••••">
+    <input id="sbPass" type="password" class="hm-input text-xs mb-2" placeholder="Password admin untuk menampilkan key" autocomplete="current-password">
+    <div class="flex gap-2">
+        <button type="button" id="sbShow" class="btn-primary" style="padding:8px 14px;font-size:12px;">Tampilkan</button>
+        <button type="button" id="sbCopy" class="btn-primary" style="padding:8px 14px;font-size:12px;" disabled>Salin Key</button>
+    </div>
+    <div id="sbMsg" class="text-[11px] mt-2"></div>
+</div>
+<script>
+(function () {
+    const $ = (id) => document.getElementById(id);
+    let key = '', timer;
+    const hide = () => { key = ''; $('sbKey').value = '••••••••••••••••'; $('sbCopy').disabled = true; };
+    fetch('/admin/settings/supabase').then(r => r.json())
+        .then(d => { $('sbUrl').value = d.url || '(belum diisi)'; })
+        .catch(e => { $('sbMsg').textContent = 'Gagal memuat: ' + e.message; });
+    $('sbShow').addEventListener('click', async () => {
+        try {
+            const r = await fetch('/admin/settings/supabase/reveal', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: $('sbPass').value }) });
+            const d = await r.json();
+            $('sbPass').value = '';
+            if (!d.success) { hide(); $('sbMsg').textContent = d.message; return; }
+            key = d.key; $('sbKey').value = key; $('sbCopy').disabled = false;
+            $('sbMsg').textContent = 'Key disembunyikan lagi dalam 30 detik.';
+            clearTimeout(timer); timer = setTimeout(() => { hide(); $('sbMsg').textContent = ''; }, 30000);
+        } catch (e) { $('sbMsg').textContent = 'Gagal: ' + e.message; }
+    });
+    $('sbCopy').addEventListener('click', () => navigator.clipboard.writeText(key).then(() => { $('sbMsg').textContent = 'Key disalin.'; }));
+})();
+</script>

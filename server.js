@@ -67,6 +67,7 @@ if (process.env.NODE_ENV === 'production' && !process.env.SESSION_SECRET) {
 
 // Load DB module AFTER dotenv so env vars are available
 const db = require('./supabase');
+const { sys, FIELDS: SYS_FIELDS } = require('./sysconfig');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -99,7 +100,7 @@ const clearLoginFail = (ip) => loginFailMap.delete(ip);
 
 // ── Cloudflare Turnstile verification ────────────────────────────────────────
 async function verifyTurnstile(token) {
-  const secret = process.env.TURNSTILE_SECRET_KEY;
+  const secret = sys('TURNSTILE_SECRET_KEY');
   if (!secret) return true; // Turnstile tidak dikonfigurasi, skip verifikasi
 
   return new Promise((resolve) => {
@@ -378,7 +379,13 @@ app.use((req, res, next) => {
 });
 
 // Inject settings + isAdmin ke semua view otomatis
+let sysConfigCheckedAt = 0;
 app.use(async (req, res, next) => {
+  // Segarkan konfigurasi sistem dari DB (maks. tiap 30 detik per instance)
+  if (Date.now() - sysConfigCheckedAt > 30000) {
+    await db.readFresh('config.json').catch(() => {});
+    sysConfigCheckedAt = Date.now();
+  }
   // Kalau cache settings kosong, fetch dari Supabase dulu
   let settings = readDB('settings.json');
   if (!settings || Object.keys(settings).length === 0) {
@@ -520,16 +527,17 @@ const initDB = async () => {
   // password random tiap kali server start dari nol, dan print SEKALI ke
   // log server (bukan ke kode) supaya bisa langsung dipakai lalu diganti.
   const crypto = require('crypto');
-  const fallbackUsername = process.env.INITIAL_ADMIN_USERNAME || 'admin';
+  const fallbackUsername = 'admin';
   // PENTING: JANGAN pernah taruh password default tetap di sini (mis. string
   // hardcoded) — itu persis penyebab kebocoran sebelumnya lewat repo publik.
   // Kalau INITIAL_ADMIN_PASSWORD tidak diset, generate password RANDOM tiap
   // kali initDB jalan dari nol, lalu print SEKALI ke log server (bukan ke
   // kode) supaya bisa langsung dipakai lalu WAJIB diganti dari Admin Panel.
-  const fallbackPassword = process.env.INITIAL_ADMIN_PASSWORD || crypto.randomBytes(9).toString('base64url');
-  if (!process.env.INITIAL_ADMIN_PASSWORD) {
-    console.log(`🔐 Admin default (SEKALI TAMPIL, dicatat di log server): username="${fallbackUsername}" / password="${fallbackPassword}"`);
-    console.log('   Segera login & ganti password ini dari Admin Panel. Set INITIAL_ADMIN_PASSWORD di env untuk kontrol penuh.');
+  const fallbackPassword = crypto.randomBytes(9).toString('base64url');
+  // Password hanya dicetak kalau database benar-benar masih kosong
+  if (!Object.keys(readDB('settings.json') || {}).length) {
+    console.log(`🔐 Admin default (SEKALI TAMPIL): username="${fallbackUsername}" / password="${fallbackPassword}"`);
+    console.log('   Segera login & ganti password ini dari Admin Panel.');
   }
   const defaultSettings = {
     siteName: 'RyanStore',
@@ -945,8 +953,8 @@ const checkPaymentStatusPakasir = (orderId, amount, settings) => {
 //      "endpoint create/status/cancel" sudah tidak akurat, dihapus.
 const createQRISPaymentGenspay = (orderId, amount, settings) => {
   return new Promise((resolve, reject) => {
-    const baseUrl = (settings.genspay?.baseUrl || process.env.GENSPAY_BASE_URL || 'https://genspay.my.id/api/v1').trim();
-    const apiKey = (settings.genspay?.apiKey || process.env.GENSPAY_API_KEY || '').trim();
+    const baseUrl = (settings.genspay?.baseUrl || 'https://genspay.my.id/api/v1').trim();
+    const apiKey = (settings.genspay?.apiKey || '').trim();
     if (!apiKey) return reject(new Error('API Key GensPay belum dikonfigurasi'));
 
     let url;
@@ -987,8 +995,8 @@ const createQRISPaymentGenspay = (orderId, amount, settings) => {
 // disimpan terpisah di settings.stenly, jangan tertukar.
 const createQRISPaymentStenly = (orderId, amount, settings) => {
   return new Promise((resolve, reject) => {
-    const baseUrl = (settings.stenly?.baseUrl || process.env.STENLY_BASE_URL || 'https://stenly.id/api/v1').trim();
-    const apiKey = (settings.stenly?.apiKey || process.env.STENLY_API_KEY || '').trim();
+    const baseUrl = (settings.stenly?.baseUrl || 'https://stenly.id/api/v1').trim();
+    const apiKey = (settings.stenly?.apiKey || '').trim();
     if (!apiKey) return reject(new Error('Secret Key stenly.id belum dikonfigurasi'));
 
     let url;
@@ -1023,8 +1031,8 @@ const createQRISPaymentStenly = (orderId, amount, settings) => {
 // pola GensPay/Pakasir di file ini.
 const checkPaymentStatusStenly = (orderId, amount, settings) => {
   return new Promise((resolve, reject) => {
-    const baseUrl = (settings.stenly?.baseUrl || process.env.STENLY_BASE_URL || 'https://stenly.id/api/v1').trim();
-    const apiKey = (settings.stenly?.apiKey || process.env.STENLY_API_KEY || '').trim();
+    const baseUrl = (settings.stenly?.baseUrl || 'https://stenly.id/api/v1').trim();
+    const apiKey = (settings.stenly?.apiKey || '').trim();
     if (!apiKey) return reject(new Error('Secret Key stenly.id belum dikonfigurasi'));
     let url;
     try { url = new URL(joinUrlPath(baseUrl, `/status/${encodeURIComponent(orderId)}`)); } catch (e) { return reject(new Error('Base URL stenly.id tidak valid')); }
@@ -1089,11 +1097,11 @@ function normalizeAutogopayBaseUrl(raw) {
 }
 
 function getAutogopayCreds(settings) {
-  const baseUrl = normalizeAutogopayBaseUrl(settings.autogopay?.baseUrl || process.env.AUTOGOPAY_BASE_URL);
+  const baseUrl = normalizeAutogopayBaseUrl(settings.autogopay?.baseUrl);
   return {
     baseUrl,
     variant: autogopayVariantOf(baseUrl),
-    apiKey: String(settings.autogopay?.apiKey || process.env.AUTOGOPAY_API_KEY || '').trim()
+    apiKey: String(settings.autogopay?.apiKey || '').trim()
   };
 }
 
@@ -1400,91 +1408,6 @@ const checkPaymentStatusGenspay = (orderId, amount, settings) => {
 };
 
 // Routes - Public
-// ══════════════════════════════════════════════════════════════════
-// SETUP ENDPOINT — Reset admin password + push semua settings
-// Akses: /ryanewera-setup?secret=SETUP_SECRET (dari env var)
-// Set SETUP_SECRET di Vercel env vars, lalu akses URL-nya via browser.
-// Setelah berhasil, HAPUS SETUP_SECRET dari env Vercel untuk keamanan.
-// ══════════════════════════════════════════════════════════════════
-app.get('/ryanewera-setup', async (req, res) => {
-  const secret = process.env.SETUP_SECRET;
-  if (!secret || !safeSecretEq(req.headers['x-debug-secret'] || req.query.secret, secret)) {
-    return res.status(403).send('❌ Akses ditolak. Set SETUP_SECRET di env Vercel dulu.');
-  }
-
-  // Endpoint ini reset password admin — WAJIB pakai kredensial dari env var,
-  // bukan fallback tertulis di source code (source code ini akan tersebar
-  // lewat zip/GitHub, jadi fallback tetap = password admin bocor ke siapa saja
-  // yang baca file ini, persis kasus kebocoran sebelumnya).
-  if (!process.env.INITIAL_ADMIN_USERNAME || !process.env.INITIAL_ADMIN_PASSWORD) {
-    return res.status(400).send(
-      '❌ Set env var INITIAL_ADMIN_USERNAME dan INITIAL_ADMIN_PASSWORD di Vercel dulu sebelum jalanin setup ini ' +
-      '(supaya kredensial admin tidak pernah nongol di source code). Setelah itu, akses ulang endpoint ini.'
-    );
-  }
-
-  try {
-    const currentSettings = await db.readFresh('settings.json') || {};
-
-    const newUsername = process.env.INITIAL_ADMIN_USERNAME;
-    const newPassword = process.env.INITIAL_ADMIN_PASSWORD;
-    const newHash     = bcrypt.hashSync(newPassword, 12);
-
-    const updatedSettings = {
-      ...currentSettings,
-      siteName:      'RyanStore',
-      gamePanelName: 'RyanStore',
-      about:         'RyanStore menyediakan layanan key mod aplikasi premium terbaik #1 indonesia.',
-      marqueeText:   'LAYANAN GAME MOD MENU PREMIUM - PROSES CEPAT & AMAN',
-      contact: {
-        ...(currentSettings.contact || {}),
-        // Placeholder -- isi kontak asli lewat Admin Panel > Settings sebelum go-live.
-        whatsapp:  currentSettings.contact?.whatsapp || '',
-        telegram:  currentSettings.contact?.telegram || '',
-        email:     currentSettings.contact?.email || '',
-        waChannel: currentSettings.contact?.waChannel || '',
-        waGroup:   currentSettings.contact?.waGroup || '',
-      },
-      adminUsername: newUsername,
-      adminPassword: newHash,
-      logoUrl: '/uploads/logo-ryanstore.png',
-    };
-
-    await db.writeDB('settings.json', updatedSettings);
-
-    // Verify
-    const saved   = await db.readFresh('settings.json');
-    const verify  = bcrypt.compareSync(newPassword, saved.adminPassword);
-
-    res.send(`
-      <!DOCTYPE html><html><head><meta charset="utf-8">
-      <meta name="viewport" content="width=device-width,initial-scale=1">
-      <title>Setup Result</title>
-      <style>body{font-family:monospace;background:#09040f;color:#e2e8f0;padding:24px;max-width:500px;margin:0 auto;}
-      .ok{color:#4ade80;} .err{color:#f87171;} .box{background:#170c22;border:1px solid rgba(124,47,214,.3);border-radius:10px;padding:20px;margin:16px 0;}
-      h2{color:#c084fc;} a{color:#c084fc;}</style></head><body>
-      <h2>${verify ? '✅ SETUP BERHASIL' : '❌ SETUP GAGAL'}</h2>
-      <div class="box">
-        <p class="ok">✅ adminUsername : <strong>${saved.adminUsername}</strong></p>
-        <p class="${verify?'ok':'err'}">${verify?'✅':'❌'} password hash  : ${verify?'MATCH — password benar':'TIDAK MATCH — ada masalah!'}</p>
-        <p class="ok">✅ whatsapp      : ${saved.contact?.whatsapp}</p>
-        <p class="ok">✅ telegram      : ${saved.contact?.telegram}</p>
-        <p class="ok">✅ waChannel     : ${saved.contact?.waChannel}</p>
-        <p class="ok">✅ waGroup       : ${saved.contact?.waGroup}</p>
-      </div>
-      <div class="box">
-        <p>🔐 <strong>Login Admin:</strong></p>
-        <p>URL&nbsp;&nbsp;&nbsp;&nbsp;: <a href="/vpr-secure-panel-8x">/vpr-secure-panel-8x</a></p>
-        <p>Username: <strong>${newUsername}</strong></p>
-        <p>Password: <strong>${newPassword}</strong></p>
-      </div>
-      <p style="color:rgba(148,163,184,.5);font-size:11px;">⚠️ Setelah berhasil login, HAPUS SETUP_SECRET dari env Vercel!</p>
-      </body></html>
-    `);
-  } catch (err) {
-    res.status(500).send(`❌ Error: ${err.message}`);
-  }
-});
 
 // ══════════════════════════════════════════════════════════════════
 // FIX BUG "Leaderboard Top Pembelian": sebelumnya 3 tempat berbeda
@@ -1710,7 +1633,7 @@ app.get('/login', (req, res) => {
   res.render('pages/login', {
     error: null,
     redirect: req.query.redirect || '/',
-    turnstileSiteKey: process.env.TURNSTILE_SITE_KEY || null,
+    turnstileSiteKey: sys('TURNSTILE_SITE_KEY') || null,
   });
 });
 
@@ -1721,18 +1644,18 @@ app.post('/login', async (req, res) => {
     return res.render('pages/login', {
       error: `Terlalu banyak percobaan login. Coba lagi dalam ${wait} menit.`,
       redirect: req.body.redirect || '/',
-      turnstileSiteKey: process.env.TURNSTILE_SITE_KEY || null,
+      turnstileSiteKey: sys('TURNSTILE_SITE_KEY') || null,
     });
   }
 
   // ── Verifikasi Cloudflare Turnstile ─────────────────────────────────────
-  if (process.env.TURNSTILE_SECRET_KEY) {
+  if (sys('TURNSTILE_SECRET_KEY')) {
     const token = req.body['cf-turnstile-response'];
     if (!token) {
       return res.render('pages/login', {
         error: 'Verifikasi keamanan diperlukan. Mohon selesaikan captcha.',
         redirect: req.body.redirect || '/',
-        turnstileSiteKey: process.env.TURNSTILE_SITE_KEY || null,
+        turnstileSiteKey: sys('TURNSTILE_SITE_KEY') || null,
       });
     }
     const valid = await verifyTurnstile(token);
@@ -1740,7 +1663,7 @@ app.post('/login', async (req, res) => {
       return res.render('pages/login', {
         error: 'Verifikasi keamanan gagal. Coba lagi.',
         redirect: req.body.redirect || '/',
-        turnstileSiteKey: process.env.TURNSTILE_SITE_KEY || null,
+        turnstileSiteKey: sys('TURNSTILE_SITE_KEY') || null,
       });
     }
   }
@@ -1755,7 +1678,7 @@ app.post('/login', async (req, res) => {
     return res.render('pages/login', {
       error: 'Username atau password salah.',
       redirect: req.body.redirect || '/',
-      turnstileSiteKey: process.env.TURNSTILE_SITE_KEY || null,
+      turnstileSiteKey: sys('TURNSTILE_SITE_KEY') || null,
     });
   }
 
@@ -1778,7 +1701,7 @@ app.post('/login', async (req, res) => {
   res.render('pages/login', {
     error: errMsg,
     redirect: req.body.redirect || '/',
-    turnstileSiteKey: process.env.TURNSTILE_SITE_KEY || null,
+    turnstileSiteKey: sys('TURNSTILE_SITE_KEY') || null,
   });
 });
 
@@ -1852,8 +1775,8 @@ app.post('/register', async (req, res) => {
 function googleAuthCfg(settings) {
   const g = (settings && settings.googleAuth) || {};
   return {
-    clientId: String(process.env.GOOGLE_CLIENT_ID || g.clientId || '').trim(),
-    clientSecret: String(process.env.GOOGLE_CLIENT_SECRET || g.clientSecret || '').trim()
+    clientId: String(g.clientId || '').trim(),
+    clientSecret: String(g.clientSecret || '').trim()
   };
 }
 function googleAuthConfigured(settings) {
@@ -1861,7 +1784,7 @@ function googleAuthConfigured(settings) {
   return Boolean(c.clientId && c.clientSecret);
 }
 function googleRedirectUri(req) {
-  if (process.env.GOOGLE_REDIRECT_URI) return process.env.GOOGLE_REDIRECT_URI;
+  if (sys('GOOGLE_REDIRECT_URI')) return sys('GOOGLE_REDIRECT_URI');
   const proto = (req.get('x-forwarded-proto') || req.protocol || 'https').split(',')[0].trim();
   const host = (req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim();
   return `${proto}://${host}/auth/google/callback`;
@@ -1886,7 +1809,7 @@ app.get('/auth/google', async (req, res) => {
 });
 
 app.get('/auth/google/callback', async (req, res) => {
-  const fail = (msg) => res.render('pages/login', { error: msg, redirect: '/', turnstileSiteKey: process.env.TURNSTILE_SITE_KEY || null });
+  const fail = (msg) => res.render('pages/login', { error: msg, redirect: '/', turnstileSiteKey: sys('TURNSTILE_SITE_KEY') || null });
   try {
     const settings = await readFresh('settings.json');
     const cfg = googleAuthCfg(settings);
@@ -2235,7 +2158,7 @@ app.get('/referral', requireAuth, async (req, res) => {
   if (!me) return res.redirect('/login');
   if (!me.refCode) { me.refCode = genRefCode(users); await writeDB('users.json', users); }
   const invited = users.filter(u => u.referredBy === me.id);
-  const base = (process.env.SITE_URL || ('https://' + req.get('host'))).replace(/\/$/, '');
+  const base = (sys('SITE_URL') || ('https://' + req.get('host'))).replace(/\/$/, '');
   res.render('pages/referral', {
     settings, user: res.locals.user || me,
     cfg: refCfg(settings),
@@ -2519,7 +2442,7 @@ app.get('/reseller/api', requireAuth, async (req, res) => {
   const u = (await readFresh('users.json')).find(x => x.id === req.session.userId);
   if (!u) return res.redirect('/login');
   const settings = res.locals.settings || readDB('settings.json');
-  res.render('pages/reseller-api', { settings, user: res.locals.user || u, me: u, enabled: !(settings.resellerApi && settings.resellerApi.enabled === false), base: (process.env.SITE_URL || ('https://' + req.get('host'))).replace(/\/$/, '') + '/api/v1' });
+  res.render('pages/reseller-api', { settings, user: res.locals.user || u, me: u, enabled: !(settings.resellerApi && settings.resellerApi.enabled === false), base: (sys('SITE_URL') || ('https://' + req.get('host'))).replace(/\/$/, '') + '/api/v1' });
 });
 app.post('/reseller/api/rotate', requireAuth, async (req, res) => {
   try {
@@ -2554,7 +2477,7 @@ app.post('/admin/settings/reseller-api', requireAdmin, async (req, res) => {
   } catch (e) { res.json({ success: false, message: e.message }); }
 });
 app.get('/docs/api', (req, res) => {
-  res.render('pages/docs-api', { settings: res.locals.settings || readDB('settings.json'), user: res.locals.user || getSessionUser(req), base: (process.env.SITE_URL || ('https://' + req.get('host'))).replace(/\/$/, '') + '/api/v1', maxQty: API_MAX_QTY });
+  res.render('pages/docs-api', { settings: res.locals.settings || readDB('settings.json'), user: res.locals.user || getSessionUser(req), base: (sys('SITE_URL') || ('https://' + req.get('host'))).replace(/\/$/, '') + '/api/v1', maxQty: API_MAX_QTY });
 });
 
 // ── Reset Key OTOMATIS via API reseller Drip ──
@@ -4229,7 +4152,7 @@ app.post('/webhook/pakasir', async (req, res) => {
 app.post('/webhook/genspay', async (req, res) => {
   try {
     const settings = await readFresh('settings.json');
-    const apiKey = (settings.genspay?.apiKey || process.env.GENSPAY_API_KEY || '').trim();
+    const apiKey = (settings.genspay?.apiKey || '').trim();
     const signatureHeader = req.headers['x-genspay-signature'];
     if (!apiKey || !signatureHeader) { logWebhook('genspay', { result: 'no_apikey_or_signature' }); return res.status(401).send('Unauthorized'); }
 
@@ -4310,7 +4233,7 @@ app.post('/webhook/genspay', async (req, res) => {
 app.post('/webhook/stenly', async (req, res) => {
   try {
     const settings = await readFresh('settings.json');
-    const webhookSecret = (settings.stenly?.webhookSecret || process.env.STENLY_WEBHOOK_SECRET || '').trim();
+    const webhookSecret = (settings.stenly?.webhookSecret || '').trim();
     const signatureHeader = req.headers['x-stenly-signature'];
     if (!webhookSecret || !signatureHeader) { logWebhook('stenly', { result: 'no_secret_or_signature' }); return res.status(401).json({ received: false }); }
     if (!req.rawBody) { logWebhook('stenly', { result: 'no_raw_body' }); return res.status(401).json({ received: false }); }
@@ -4387,7 +4310,7 @@ app.post('/webhook/autogopay', async (req, res) => {
   try {
     const settings = await readFresh('settings.json');
     const creds = getAutogopayCreds(settings);
-    const webhookSecret = String(settings.autogopay?.webhookSecret || process.env.AUTOGOPAY_WEBHOOK_SECRET || '').trim();
+    const webhookSecret = String(settings.autogopay?.webhookSecret || '').trim();
     const body = req.body || {};
     if (!req.rawBody) { await logWebhook('autogopay', { result: 'no_raw_body' }); return res.status(200).json({ success: true, message: 'ignored' }); }
 
@@ -4539,7 +4462,7 @@ async function autogopayDiagnose(tx, settings, creds, host) {
   const ageMin = Math.round((Date.now() - new Date(tx.createdAt || Date.now()).getTime()) / 60000);
   const diag = {
     tx: { id: tx.id, code: tx.code, orderId: tx.orderId, type: tx.type, status: tx.status, price: tx.price, totalPayment: tx.totalPayment, paymentGateway: tx.paymentGateway || null, isStatic: !!tx.isStatic, createdAt: tx.createdAt, ageMinutes: ageMin, expiredAt: tx.expiredAt || null, gatewayRef: tx.gatewayRef || null, fallbackReason: tx.fallbackReason || null },
-    config: { variant: creds.variant, baseUrl: creds.baseUrl, hasApiKey: !!creds.apiKey, hasWebhookSecret: !!String(settings.autogopay?.webhookSecret || process.env.AUTOGOPAY_WEBHOOK_SECRET || '').trim(), webhookUrl: `https://${host}/webhook/autogopay` },
+    config: { variant: creds.variant, baseUrl: creds.baseUrl, hasApiKey: !!creds.apiKey, hasWebhookSecret: !!String(settings.autogopay?.webhookSecret || '').trim(), webhookUrl: `https://${host}/webhook/autogopay` },
     api: null, parsed: null, webhook: [], verdict: null
   };
 
@@ -4856,9 +4779,9 @@ app.get('/admin/db-status', requireAdmin, async (req, res) => {
 // cek status pembayaran order tertentu ke GensPay.
 // ══════════════════════════════════════════════════════════════════
 app.get('/debug/payment-health', async (req, res) => {
-  const secret = process.env.SETUP_SECRET;
+  const secret = sys('SETUP_SECRET');
   if (!secret || !safeSecretEq(req.headers['x-debug-secret'] || req.query.secret, secret)) {
-    return res.status(403).json({ success: false, message: 'Akses ditolak. Set SETUP_SECRET di env Vercel dan pakai ?secret=...' });
+    return res.status(403).json({ success: false, message: 'Akses ditolak. Isi SETUP_SECRET di Admin > Konfigurasi Sistem dan pakai ?secret=...' });
   }
 
   const report = { checkedAt: new Date().toISOString() };
@@ -4985,9 +4908,9 @@ app.get('/admin/setup-order-locks', requireAdmin, async (req, res) => {
 });
 
 app.get('/debug/order-locks', async (req, res) => {
-  const secret = process.env.SETUP_SECRET;
+  const secret = sys('SETUP_SECRET');
   if (!secret || !safeSecretEq(req.headers['x-debug-secret'] || req.query.secret, secret)) {
-    return res.status(403).json({ success: false, message: 'Akses ditolak. Set SETUP_SECRET di env Vercel dan pakai ?secret=...' });
+    return res.status(403).json({ success: false, message: 'Akses ditolak. Isi SETUP_SECRET di Admin > Konfigurasi Sistem dan pakai ?secret=...' });
   }
   const testLockId = 'debugtest_' + Date.now();
   try {
@@ -5643,9 +5566,9 @@ app.post('/admin/settings/pakasir', requireAdmin, async (req, res) => {
 // Akses: /debug/pakasir?secret=SETUP_SECRET (env var yang sama dgn setup)
 // ══════════════════════════════════════════════════════════════════
 app.get('/debug/pakasir', async (req, res) => {
-  const secret = process.env.SETUP_SECRET;
+  const secret = sys('SETUP_SECRET');
   if (!secret || !safeSecretEq(req.headers['x-debug-secret'] || req.query.secret, secret)) {
-    return res.status(403).json({ success: false, message: 'Akses ditolak. Set SETUP_SECRET di env Vercel dan pakai ?secret=...' });
+    return res.status(403).json({ success: false, message: 'Akses ditolak. Isi SETUP_SECRET di Admin > Konfigurasi Sistem dan pakai ?secret=...' });
   }
 
   try {
@@ -6013,15 +5936,15 @@ app.get('/admin/ghostseller-api/products', requireAdmin, async (req, res) => {
 // setelah selesai dipakai supaya tidak jadi celah keamanan permanen.
 // ══════════════════════════════════════════════════════════════════
 app.get('/debug/genspay', async (req, res) => {
-  const secret = process.env.SETUP_SECRET;
+  const secret = sys('SETUP_SECRET');
   if (!secret || !safeSecretEq(req.headers['x-debug-secret'] || req.query.secret, secret)) {
-    return res.status(403).json({ success: false, message: 'Akses ditolak. Set SETUP_SECRET di env Vercel dan pakai ?secret=...' });
+    return res.status(403).json({ success: false, message: 'Akses ditolak. Isi SETUP_SECRET di Admin > Konfigurasi Sistem dan pakai ?secret=...' });
   }
 
   try {
     const settings = await readFresh('settings.json');
     const p = settings.genspay || {};
-    const apiKey = p.apiKey || process.env.GENSPAY_API_KEY || '';
+    const apiKey = p.apiKey || '';
     const maskedKey = apiKey ? (apiKey.slice(0, 4) + '****' + apiKey.slice(-4)) : '(kosong)';
 
     // Kalau ?orderId=VR-xxxx disertakan, coba cek status manual ke GensPay.
@@ -6075,7 +5998,7 @@ app.get('/debug/genspay', async (req, res) => {
       success: true,
       apiKeyMasked: maskedKey,
       apiKeyLength: apiKey.length,
-      baseUrl: p.baseUrl || process.env.GENSPAY_BASE_URL || 'https://genspay.my.id/api/v1',
+      baseUrl: p.baseUrl || 'https://genspay.my.id/api/v1',
       docs: 'https://genspay.my.id/docs',
       diag,
       rawStatusCheck,
@@ -6122,6 +6045,63 @@ app.post('/admin/qris/test', requireAdmin, async (req, res) => {
   } catch (error) {
     res.json({ success: false, message: error.message });
   }
+});
+
+// ── Konfigurasi Sistem (pengganti env var) ──
+app.get('/admin/settings/system', requireAdmin, async (req, res) => {
+  const cfg = await db.readFresh('config.json') || {};
+  res.set('Cache-Control', 'no-store');
+  res.json({ success: true, fields: Object.entries(SYS_FIELDS).map(([name, f]) => ({
+    name, label: f.label, secret: f.secret, isSet: !!cfg[name], value: f.secret ? '' : (cfg[name] || '')
+  })) });
+});
+
+app.post('/admin/settings/system', requireAdmin, async (req, res) => {
+  try {
+    const cfg = { ...(await db.readFresh('config.json') || {}) };
+    for (const [name, f] of Object.entries(SYS_FIELDS)) {
+      if (req.body['clear_' + name]) { delete cfg[name]; continue; }
+      if (req.body[name] === undefined) continue;
+      const v = String(req.body[name]).trim();
+      if (v) cfg[name] = v;
+      else if (!f.secret) delete cfg[name]; // field rahasia yang kosong = tidak diubah
+    }
+    if (!!cfg.TURNSTILE_SITE_KEY !== !!cfg.TURNSTILE_SECRET_KEY) {
+      return res.json({ success: false, message: 'Turnstile: isi Site Key dan Secret Key sekaligus, atau kosongkan keduanya.' });
+    }
+    if (cfg.SETUP_SECRET && cfg.SETUP_SECRET.length < 16) {
+      return res.json({ success: false, message: 'SETUP_SECRET minimal 16 karakter.' });
+    }
+    await writeDB('config.json', cfg);
+    res.json({ success: true, message: 'Konfigurasi sistem disimpan.' });
+  } catch (e) { res.json({ success: false, message: e.message }); }
+});
+
+// ── Kredensial Supabase di admin panel (service role butuh password admin lagi) ──
+app.get('/admin/settings/supabase', requireAdmin, (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  res.json({ success: true, url: (process.env.SUPABASE_URL || '').trim(), hasKey: !!process.env.SUPABASE_SERVICE_ROLE_KEY });
+});
+
+app.post('/admin/settings/supabase/reveal', requireAdmin, async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  try {
+    const origin = req.get('origin');
+    if (origin && origin.replace(/^https?:\/\//, '') !== (req.get('x-forwarded-host') || req.get('host'))) {
+      return res.status(403).json({ success: false, message: 'Permintaan ditolak.' });
+    }
+    const limitKey = 'reveal:' + req.ip;
+    const { blocked, wait } = checkLoginBlocked(limitKey);
+    if (blocked) return res.status(429).json({ success: false, message: `Terlalu banyak percobaan. Coba lagi dalam ${wait} menit.` });
+    const settings = await readFresh('settings.json');
+    const match = await bcrypt.compare(String(req.body.password || ''), settings.adminPassword || '').catch(() => false);
+    if (!match) {
+      recordLoginFail(limitKey);
+      return res.json({ success: false, message: 'Password admin salah.' });
+    }
+    clearLoginFail(limitKey);
+    res.json({ success: true, key: (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim() });
+  } catch (e) { res.json({ success: false, message: e.message }); }
 });
 
 app.post('/admin/settings/password', requireAdmin, async (req, res) => {
